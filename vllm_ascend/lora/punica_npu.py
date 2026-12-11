@@ -205,7 +205,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
 
     def _get_token_lora_indices(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.narrow(self._token_lora_indices, 0, 0, x.size(0))
+        # `_token_lora_indices` is allocated with torch.empty() and only its first
+        # `indices_len[0]` entries are filled by _update_base_metadata(), so slicing by
+        # x.size(0) alone can read uninitialized memory.  Clamp to the initialized
+        # region -- and never exceed x.size(0), since bgmv computes
+        # y[i] = x[i] @ w[indices[i]] and more indices than rows would over-index x.
+        return torch.narrow(
+            self._token_lora_indices, 0, 0, min(x.size(0), self.indices_len[0])
+        )
 
     def _in_graph_mode(self) -> bool:
         try:
@@ -593,7 +600,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        # `_sampler_indices` is allocated with torch.empty() and only its first
+        # `indices_len[1]` entries are filled by _update_base_metadata(). During prefill
+        # prompt-logits x.size(0) can exceed that, so slicing by x.size(0) reads
+        # uninitialized memory and makes bgmv_shrink index out of bounds on Ascend
+        # (507057 GM OOB / 507035 IndexCheck).  Clamp to the initialized region.
+        indices = torch.narrow(
+            self._sampler_indices, 0, 0, min(x.size(0), self.indices_len[1])
+        )
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).

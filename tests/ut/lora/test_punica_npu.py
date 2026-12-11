@@ -425,3 +425,71 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+def test_add_lora_logits_does_not_read_past_valid_sampler_indices() -> None:
+    """Regression test: add_lora_logits must not hand uninitialized indices to the kernel.
+
+    ``PunicaWrapperBase.__init__`` allocates ``self._sampler_indices`` with
+    ``torch.empty(max_num_batched_tokens)`` and ``_update_base_metadata()`` only fills
+    the first ``indices_len[1]`` entries.  During prefill prompt-logits
+    (``LogitsProcessorWithLoRA``) ``x.size(0)`` can be far larger than that, so slicing
+    by ``x.size(0)`` exposes uninitialized memory.  On Ascend this surfaces as
+    ``bgmv_shrink`` GM OOB (507057) or ``IndexCheckKernel`` asserting
+    ``index value -2147483648`` (507035).
+
+    The pre-existing ``test_add_lora_logits_uses_sampler_indices`` cannot catch this:
+    ``_make_wrapper`` installs a 4-element ``_sampler_indices`` and the test uses
+    ``x.size(0) == indices_len[1] == 2``, so the overrun never happens.
+
+    The code path is device independent (the wrapper is mocked), so this test runs on CPU.
+    """
+    wrapper = _make_wrapper()
+    sentinel = -2147483648  # the value observed in the field on an overrun
+    wrapper._sampler_indices = torch.full((8,), sentinel, dtype=torch.long)
+    wrapper._sampler_indices[:2] = torch.tensor([1, 0])
+    wrapper.indices_len = [2, 2, 2, 2]
+
+    # 4 logits rows, but only 2 valid sampler indices -> the overrun window is open.
+    y = torch.zeros(4, 8)
+    x = torch.ones(4, 4)
+    a = torch.ones(3, 4, 4)
+    b = torch.ones(3, 8, 4)
+
+    wrapper.add_lora_logits(y, x, a, b, 0.5)
+
+    passed = wrapper.bgmv_shrink.call_args.args[3]
+    assert sentinel not in passed.tolist(), (
+        "add_lora_logits passed uninitialized sampler indices to bgmv_shrink: "
+        f"{passed.tolist()} (valid entries: {wrapper._sampler_indices[:2].tolist()})"
+    )
+
+
+def test_get_token_lora_indices_does_not_read_past_valid_region() -> None:
+    """Same class of bug as test_add_lora_logits_does_not_read_past_valid_sampler_indices.
+
+    ``_get_token_lora_indices`` slices ``self._token_lora_indices`` (also allocated with
+    ``torch.empty``) by ``x.size(0)`` instead of the initialized region
+    ``indices_len[0]``.  All bgmv paths (``bgmv_shrink`` / ``bgmv_expand`` /
+    ``bgmv_expand_slice``) route through this helper, so the overrun is shared.
+    """
+    wrapper = _make_wrapper()
+    sentinel = -2147483648
+    wrapper._token_lora_indices = torch.full((8,), sentinel, dtype=torch.long)
+    wrapper._token_lora_indices[:2] = torch.tensor([1, 0])
+    wrapper.indices_len = [2, 2, 2, 2]
+
+    # 4 rows requested, only 2 indices initialized -> overrun window is open.
+    out = wrapper._get_token_lora_indices(torch.ones(4, 4))
+    assert sentinel not in out.tolist(), (
+        f"_get_token_lora_indices returned uninitialized indices: {out.tolist()}"
+    )
+
+    # It must also never hand the kernel MORE indices than rows in x: bgmv computes
+    # y[i] = x[i] @ w[indices[i]], so len(indices) > x.size(0) would over-index x.
+    wrapper.indices_len = [8, 8, 8, 8]
+    out2 = wrapper._get_token_lora_indices(torch.ones(3, 4))
+    assert len(out2) <= 3, (
+        f"_get_token_lora_indices returned {len(out2)} indices for 3 rows; "
+        "bgmv would over-index x"
+    )
