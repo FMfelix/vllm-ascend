@@ -70,3 +70,55 @@ def test_traversal_id_cannot_reach_parent(tmp_path):
 
     assert list(victim.iterdir()) == [], "req_id escaped dump_root via '..'"
     assert not os.path.exists(str(victim) + "/dump_skipped.json")
+
+
+def test_guard_refuses_to_write_outside_root_when_sanitiser_is_bypassed(tmp_path, monkeypatch):
+    """Defence in depth: if a future edit drops the sanitiser, the writer must REFUSE.
+
+    ``is_within_root`` is the second line of defence behind ``safe_path_component``.
+    Simulate the regression it exists for -- sanitisation removed -- and check that the
+    writer declines to create the file instead of escaping ``dump_root``.
+
+    NOTE the input needs TWO levels up: joined onto ``<root>/<incident>/`` a single
+    ``..`` still resolves inside ``<root>``, so only ``../../victim`` actually escapes.
+    """
+    import vllm_ascend.observability.runtime_guard.dump as dump_mod
+
+    monkeypatch.setattr(dump_mod, "safe_path_component", lambda value, **kwargs: str(value))
+
+    root = tmp_path / "dump_root"
+    root.mkdir()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+
+    out = dump_mod.write_kv_dump_skipped(
+        root,
+        req_id="../../victim",
+        incident_type="incident",
+        reason="test",
+    )
+
+    assert out is None, "writer must refuse to write outside dump_root"
+    assert list(victim.iterdir()) == [], "req_id escaped dump_root with the sanitiser bypassed"
+
+
+def test_guard_refuses_for_request_info_writer(tmp_path, monkeypatch):
+    """The same guard must cover ``write_kv_dump_request_info`` (the other write point)."""
+    import vllm_ascend.observability.runtime_guard.dump as dump_mod
+
+    monkeypatch.setattr(dump_mod, "safe_path_component", lambda value, **kwargs: str(value))
+
+    root = tmp_path / "dump_root"
+    root.mkdir()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+
+    out = dump_mod.write_kv_dump_request_info(
+        root,
+        req_id="../../victim",
+        incident_type="incident",
+        detail={"note": "test"},
+    )
+
+    assert out is None, "writer must refuse to write outside dump_root"
+    assert list(victim.iterdir()) == []

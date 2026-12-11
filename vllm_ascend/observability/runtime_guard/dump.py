@@ -36,7 +36,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_pp_rank,
     runner_tp_rank,
 )
-from vllm_ascend.observability.runtime_guard.paths import safe_path_component
+from vllm_ascend.observability.runtime_guard.paths import is_within_root, safe_path_component
 
 logger = init_logger_ascend(__name__)
 
@@ -128,6 +128,14 @@ def write_kv_dump_skipped(
     }
     if detail:
         payload["detail"] = dict(detail)
+    if not is_within_root(path, dump_root):
+        logger.error(
+            "[runtime_guard dump_kv] refusing to write outside dump_root: req_id=%s path=%s root=%s",
+            req_id,
+            path,
+            dump_root,
+        )
+        return None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -204,6 +212,14 @@ def write_kv_dump_request_info(
     }
     if manager_block_ids_by_group is not None:
         payload["manager_block_ids_by_group"] = manager_block_ids_by_group
+    if not is_within_root(path, dump_root):
+        logger.error(
+            "[runtime_guard dump_kv] refusing to write outside dump_root: req_id=%s path=%s root=%s",
+            req_id,
+            path,
+            dump_root,
+        )
+        return None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(dumps_report_json(payload, indent=2) + "\n", encoding="utf-8")
