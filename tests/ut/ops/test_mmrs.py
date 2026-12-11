@@ -385,3 +385,49 @@ def test_weight_changes_are_picked_up_without_cache(harness):
     h.layer.weight.fill_(3)
     torch.testing.assert_close(h.op.run(x), h.scatter(h.projection(h.layer, x, None)))
     assert h.weight_format.call_count == 3  # validated on every fused forward
+
+
+# --- MegaMoe / MMRS mutual exclusion (issue #25581) -------------------------
+
+
+@pytest.fixture(autouse=True)
+def _cann_megamoe_off_by_default():
+    """MegaMoe is off unless a test opts in.
+
+    ``_find_static_reason`` consults ``use_cann_megamoe``, which reads the global
+    Ascend config; unit tests do not initialize it, so the gate is stubbed here to
+    keep every pre-existing test on its original path.
+    """
+    with patch.object(mmrs, "use_cann_megamoe", return_value=False, create=True):
+        yield
+
+
+def test_cann_megamoe_is_mutually_exclusive_with_layer_mmrs(harness):
+    """#25581: CANN MegaMoe and the SP MM+ReduceScatter fusion cannot coexist.
+
+    ``enable_fused_mc2=2/3`` (CANN MegaMoe) reserves the device AI CPU (KFC)
+    communication resources for its own reduce-scatter. Allocating a second
+    MC2-style operator in the same process makes ``HcclAllocComResourceByTiling``
+    fail with ``ret = 15`` -> ``507018``, which aborts the engine on the first
+    prefill batch in the fused operator's token window. The layer op must
+    therefore report a static reason and stay on the plain MM + ReduceScatter
+    path while MegaMoe is active.
+    """
+    h = harness
+    with patch.object(mmrs, "use_cann_megamoe", return_value=True, create=True):
+        op = make_op(h.layer)
+
+    assert op._static_reason is not None, "MMRS must not fuse while MegaMoe holds the KFC resources"
+    assert "MegaMoe" in op._static_reason, op._static_reason
+    assert op._can_fuse(torch.ones(2, 256, dtype=torch.bfloat16)) is False
+    h.fused.assert_not_called()
+
+
+def test_mmrs_stays_available_when_megamoe_is_off(harness):
+    """The guard is scoped to MegaMoe: with it off the fused path still works."""
+    h = harness
+    with patch.object(mmrs, "use_cann_megamoe", return_value=False, create=True):
+        op = make_op(h.layer)
+
+    assert op._static_reason is None, op._static_reason
+    assert op._can_fuse(torch.ones(2, 256, dtype=torch.bfloat16)) is True
